@@ -1,9 +1,19 @@
 /**
  * glm-provider — Production-ready OpenAI-compatible provider for GLM-5.3-Flash
  *
- * Bridges any OpenAI SDK client (Cline / Roo Code / curl / python-openai) to the
- * current Z.ai account via z-ai-web-dev-sdk. The account token is read from
- * /etc/.z-ai-config (or ~/.z-ai-config) automatically — zero key management.
+ * Bridges any OpenAI SDK client (Cline / Roo Code / curl / python-openai) to
+ * the Z.ai GLM backend through ONE UpstreamAdapter interface with two drop-in
+ * implementations (Variant B):
+ *
+ *  - HTTP adapter (preferred when ZAI_API_KEY is present in
+ *    mini-services/glm-provider/.env): POSTs the exact same payload to
+ *    https://api.z.ai/api/paas/v4/chat/completions with
+ *    `Authorization: Bearer <ZAI_API_KEY>`. The raw `res.body` ReadableStream
+ *    flows through the SAME R8 SSE pipeline. No key is ever hardcoded.
+ *  - SDK adapter (fallback): z-ai-web-dev-sdk reads the account token from
+ *    /etc/.z-ai-config (or ~/.z-ai-config) automatically.
+ *
+ * Both adapters return the same shape and share the same R1-R9 behavior.
  *
  * Hard-won lessons embedded (do not violate):
  *  - Backend serves the account's own model regardless of the requested one
@@ -34,6 +44,59 @@ import path from "node:path";
 const PORT = 3040;
 const MODEL_ID = "glm-5.3-flash";
 const MAX_OUTPUT_TOKENS = 98304;
+
+/** Variant B upstream endpoint (fixed — env vars/credentials never choose the target). */
+const ZAI_HTTP_URL = "https://api.z.ai/api/paas/v4/chat/completions";
+
+/** Candidate paths for the service .env, in resolution order. */
+function serviceEnvCandidates(): string[] {
+  const files: string[] = [];
+  try {
+    const moduleDir = (import.meta as any).dir || (import.meta as any).dirname;
+    if (typeof moduleDir === "string" && moduleDir) files.push(path.join(moduleDir, ".env"));
+  } catch {
+    /* import.meta.dir unavailable */
+  }
+  files.push(path.join(process.cwd(), "mini-services", "glm-provider", ".env"));
+  return [...new Set(files)];
+}
+
+/** Parse KEY=VALUE from one .env file. Never logs values. */
+function readEnvValueFromFile(file: string, key: string): string | null {
+  try {
+    for (const rawLine of readFileSync(file, "utf-8").split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq === -1) continue;
+      if (line.slice(0, eq).trim() !== key) continue;
+      let value = line.slice(eq + 1).trim();
+      if (
+        (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+        (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+      ) {
+        value = value.slice(1, -1);
+      }
+      return value || null;
+    }
+  } catch {
+    /* absent/unreadable — try the next candidate */
+  }
+  return null;
+}
+
+/**
+ * ZAI_API_KEY is read from the service .env ONLY (Variant B). Never from a
+ * root .env, never a hardcoded default. Returns the source file so startup can
+ * log a precise, actionable message.
+ */
+function loadZaiApiKey(): { key: string; file: string | null } {
+  for (const file of serviceEnvCandidates()) {
+    const value = readEnvValueFromFile(file, "ZAI_API_KEY");
+    if (value) return { key: value.trim(), file };
+  }
+  return { key: "", file: null };
+}
 
 /**
  * Key resolution is cwd-independent:
@@ -365,20 +428,111 @@ type UpstreamFail = { ok: false; status: number; message: string; code: string |
 
 const AUTH_RETRY_DELAYS_MS = [1_000, 5_000];
 
+/* ------------------------------------------------------------------ */
+/* Upstream adapters — ONE interface, two drop-in implementations      */
+/* ------------------------------------------------------------------ */
+
+type UpstreamAdapter = {
+  readonly name: "sdk" | "http";
+  /** Delays between auth-failure retries (401/403). */
+  readonly authRetryDelaysMs: readonly number[];
+  call(payload: any): Promise<unknown>;
+  /** Drop cached credential state so the next call re-reads it. */
+  reset(): void;
+};
+
+/** Existing SDK path — behavior unchanged (reads /etc/.z-ai-config). */
+const sdkAdapter: UpstreamAdapter = {
+  name: "sdk",
+  authRetryDelaysMs: AUTH_RETRY_DELAYS_MS,
+  async call(payload: any): Promise<unknown> {
+    const zai = await getZAI();
+    return zai.chat.completions.create(payload);
+  },
+  reset: resetZAI,
+};
+
+/**
+ * Variant B HTTP path. Sends the same OpenAI payload to Z.ai and returns
+ * `res.body` untouched for stream requests so R8 receives a ReadableStream.
+ * The key is re-read from the service .env on every call (rotation-friendly);
+ * nothing is cached and nothing is ever hardcoded. Non-2xx responses become
+ * `status <code>: <body>` errors, which flow through the SAME upstreamStatus /
+ * upstreamMessage / upstreamCode mapping used by the SDK path.
+ */
+const httpAdapter: UpstreamAdapter = {
+  name: "http",
+  authRetryDelaysMs: [1_000], // 401/403 -> retry ONCE
+  async call(payload: any): Promise<unknown> {
+    const { key } = loadZaiApiKey();
+    if (!key) {
+      throw new Error(
+        `status 401: ${JSON.stringify({
+          error: {
+            message:
+              "ZAI_API_KEY is missing. Add ZAI_API_KEY=<your-z.ai-api-key> to mini-services/glm-provider/.env " +
+              "(the HTTP adapter never invents a key).",
+            code: "missing_zai_api_key",
+          },
+        })}`
+      );
+    }
+
+    const res = await fetch(ZAI_HTTP_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${key}`,
+        Accept: payload?.stream === true ? "text/event-stream" : "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => "");
+      throw new Error(`status ${res.status}: ${bodyText || `HTTP ${res.status} from ${ZAI_HTTP_URL}`}`);
+    }
+
+    // Stream: hand the raw ReadableStream to R8 exactly like the SDK does.
+    if (payload?.stream === true && res.body) {
+      return res.body as ReadableStream<Uint8Array>;
+    }
+    return (await res.json()) as unknown;
+  },
+  reset() {
+    /* Stateless: the key is re-read from .env on each call. */
+  },
+};
+
+/** Startup selection: HTTP when the .env carries ZAI_API_KEY, else SDK. */
+const INITIAL_ZAI_KEY = loadZaiApiKey();
+const ACTIVE_ADAPTER: UpstreamAdapter = INITIAL_ZAI_KEY.key ? httpAdapter : sdkAdapter;
+
+if (INITIAL_ZAI_KEY.key) {
+  log(`[adapter] HTTP adapter active — ZAI_API_KEY loaded from ${INITIAL_ZAI_KEY.file} (upstream: ${ZAI_HTTP_URL})`);
+} else {
+  const expected = serviceEnvCandidates()[0] ?? "mini-services/glm-provider/.env";
+  log(
+    `[adapter] ZAI_API_KEY not found in ${expected} — using the SDK adapter ` +
+      `(needs /etc/.z-ai-config or ~/.z-ai-config). To run OUTSIDE the sandbox, add ` +
+      `ZAI_API_KEY=<your-z.ai-api-key> to that .env file. No key is invented.`
+  );
+}
+
 async function callUpstream(payload: any, tag: string): Promise<UpstreamOk | UpstreamFail> {
+  const adapter = ACTIVE_ADAPTER;
   let retried429 = false;
   let authRetries = 0;
 
   for (let attempt = 1; ; attempt++) {
     try {
-      const zai = await getZAI();
-      const result = await zai.chat.completions.create(payload);
+      const result = await adapter.call(payload);
       return { ok: true, result };
     } catch (err) {
       const s = errorString(err).slice(0, 600);
-      log(`[${tag}] upstream attempt ${attempt} failed: ${s}`);
+      log(`[${tag}] upstream (${adapter.name}) attempt ${attempt} failed: ${s}`);
 
-      // 429 rate limit: retry once after 1.2s
+      // 429 rate limit: retry once after 1.2s (same for both adapters).
       if (isRateLimitError(err) && !retried429) {
         retried429 = true;
         log(`[${tag}] 429 rate limit -> retrying once after 1.2s`);
@@ -386,17 +540,16 @@ async function callUpstream(payload: any, tag: string): Promise<UpstreamOk | Ups
         continue;
       }
 
-      // Upstream auth failure: the cached SDK client almost certainly holds
-      // credentials the platform rotated (2026-11-13: 401 "missing X-Token
-      // header" after idle). Drop the client so it re-reads /etc/.z-ai-config,
-      // wait briefly to ride out the rotation window, then retry — up to
-      // 3 total attempts (~6s extra worst case before giving up; longer
-      // windows are covered by the config watcher + keepalive watchdog).
-      if (isAuthError(err) && authRetries < AUTH_RETRY_DELAYS_MS.length) {
-        const delay = AUTH_RETRY_DELAYS_MS[authRetries];
+      // Auth failure: drop cached credentials (SDK) / re-read .env (HTTP) and
+      // retry. SDK keeps its existing 2-retry policy; HTTP retries ONCE.
+      if (isAuthError(err) && authRetries < adapter.authRetryDelaysMs.length) {
+        const delay = adapter.authRetryDelaysMs[authRetries];
         authRetries += 1;
-        resetZAI();
-        log(`[${tag}] upstream auth failure -> resetZAI() + retry ${authRetries}/${AUTH_RETRY_DELAYS_MS.length} after ${delay}ms`);
+        adapter.reset();
+        log(
+          `[${tag}] upstream (${adapter.name}) auth failure -> reset + retry ` +
+            `${authRetries}/${adapter.authRetryDelaysMs.length} after ${delay}ms`
+        );
         await sleep(delay);
         continue;
       }
@@ -431,7 +584,7 @@ const UPSTREAM_STATE = {
 
 /** Same resolution order as the SDK's loadConfig() so we stat the SAME file. */
 function currentConfigPath(): string {
-  const home = process.env.HOME || "/root";
+  const home = process.env.HOME || process.env.USERPROFILE || "/root";
   const candidates = [
     path.join(process.cwd(), ".z-ai-config"),
     path.join(home, ".z-ai-config"),
@@ -750,6 +903,7 @@ function serviceInfo() {
       "max_tokens auto-clamp to 98304",
       "model rewriting with served_model transparency",
       "429 retry + auth self-healing",
+      "dual upstream adapters: HTTP (ZAI_API_KEY) with SDK fallback",
     ],
     limits: { max_output_tokens: MAX_OUTPUT_TOKENS },
     auth: {
@@ -856,11 +1010,12 @@ Bun.serve({
           status: "ok",
           service: "glm-provider",
           model: MODEL_ID,
+          adapter: ACTIVE_ADAPTER.name,
           upstream: { ...UPSTREAM_STATE },
           self_healing: {
             config_watch_interval_s: CONFIG_WATCH_INTERVAL_MS / 1000,
             keepalive_interval_min: WATCHDOG_INTERVAL_MS / 60000,
-            auth_retries: AUTH_RETRY_DELAYS_MS.length,
+            auth_retries: ACTIVE_ADAPTER.authRetryDelaysMs.length,
           },
         });
 
