@@ -1,0 +1,98 @@
+# ============================================================
+# Secrets & credentials - NEVER commit these
+# ============================================================
+.env
+.env.*
+*.env
+!.env.example
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Sealed keys / private key material
+mini-services/glm-provider/key.sealed
+*.sealed
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.der
+*.cer
+*.crt
+id_rsa*
+id_ed25519*
+.ssh/
+
+# Platform / tool config that may hold credentials
+.z-ai-config
+.claude/
+local-*
+secrets*
+*credential*
+*.token
+
+# ============================================================
+# Dependencies & build output
+# ============================================================
+node_modules/
+.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+/.next/
+/out/
+/build/
+/dist/
+/coverage/
+*.tsbuildinfo
+next-env.d.ts
+
+# ============================================================
+# Local databases
+# ============================================================
+db/*.db
+db/*.sqlite
+db/*.sqlite3
+prisma/*.db
+*.sqlite
+*.sqlite3
+
+# ============================================================
+# Logs, pids & runtime artifacts
+# ============================================================
+*.log
+*.pid
+dev.log
+dev.out.log
+server.log
+
+# ============================================================
+# Generated screenshots & uploads (not source)
+# ============================================================
+scripts/shot-*.png
+upload/
+
+# ============================================================
+# OS / editor junk
+# ============================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# ============================================================
+# Local archives (the source tarball)
+# ============================================================
+chat-perview-*
+*.tar
+*.tar.gz
+*.tgz
+*.zip
